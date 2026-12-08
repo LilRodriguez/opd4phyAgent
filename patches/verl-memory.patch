@@ -1,0 +1,98 @@
+diff --git a/verl/trainer/distillation/fsdp/losses.py b/verl/trainer/distillation/fsdp/losses.py
+index f396f401..48ca4d86 100644
+--- a/verl/trainer/distillation/fsdp/losses.py
++++ b/verl/trainer/distillation/fsdp/losses.py
+@@ -24,44 +24,56 @@ from verl.utils.ulysses import (
+ from verl.workers.config import DistillationConfig, DistillationLossConfig
+ 
+ 
+-def _chunked_topk_log_probs(
+-    logits: torch.Tensor,
+-    topk_ids: torch.Tensor,
+-    chunk_size: int = 4096,
+-) -> torch.Tensor:
+-    """Compute log_softmax(logits).gather(topk_ids) without materializing [B, T, V].
+-
+-    Uses the identity:
+-        log_softmax(x).gather(idx) == x.gather(idx) - logsumexp(x, keepdim=True)
+-    Streams the reduction in chunks of `chunk_size` tokens along (B*T) with fp32
+-    logsumexp for numerical stability.
++class _ChunkedTopkLogProbs(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, logits, topk_ids, chunk_size):
++        shape = logits.shape
++        flat = logits.reshape(-1, shape[-1])
++        ids = topk_ids.reshape(-1, topk_ids.shape[-1])
++        out = torch.empty(ids.shape, dtype=logits.dtype, device=logits.device)
++        log_z = torch.empty((flat.shape[0], 1), dtype=torch.float32, device=logits.device)
++        for start in range(0, flat.shape[0], chunk_size):
++            end = min(start + chunk_size, flat.shape[0])
++            values = flat[start:end].float()
++            normalizer = torch.logsumexp(values, dim=-1, keepdim=True)
++            log_z[start:end] = normalizer
++            out[start:end] = (values.gather(-1, ids[start:end]) - normalizer).to(logits.dtype)
++            del values, normalizer
++        ctx.save_for_backward(flat, ids, log_z)
++        ctx.shape = shape
++        ctx.chunk_size = chunk_size
++        return out.reshape(*shape[:-1], topk_ids.shape[-1])
++
++    @staticmethod
++    @torch.autograd.function.once_differentiable
++    def backward(ctx, grad_output):
++        flat, ids, log_z = ctx.saved_tensors
++        grad_topk = grad_output.reshape(ids.shape)
++        grad_logits = torch.empty_like(flat)
++        for start in range(0, flat.shape[0], ctx.chunk_size):
++            end = min(start + ctx.chunk_size, flat.shape[0])
++            # Reuse this one FP32 chunk for probabilities and their gradient.
++            values = flat[start:end].float().clone() if flat.dtype == torch.float32 else flat[start:end].float()
++            values.sub_(log_z[start:end]).exp_()
++            grad = grad_topk[start:end].float()
++            values.mul_(-grad.sum(dim=-1, keepdim=True))
++            values.scatter_add_(-1, ids[start:end], grad)
++            grad_logits[start:end] = values.to(flat.dtype)
++            del values, grad
++        return grad_logits.reshape(ctx.shape), None, None
++
++
++def _chunked_topk_log_probs(logits, topk_ids, chunk_size=4096):
++    """Same top-k log probabilities, without retaining every FP32 chunk.
++
++The backward computes the exact first-order derivative in FP32 chunks. Only
++the original logits, requested indices, and one normalizer per token survive
++the forward. Higher-order differentiation is deliberately unsupported.
++"""
++    if logits.numel() == 0:
++        return torch.empty(topk_ids.shape, dtype=logits.dtype, device=logits.device)
++    return _ChunkedTopkLogProbs.apply(logits, topk_ids, chunk_size)
+ 
+-    Args:
+-        logits:    [B, T, V] student logits.
+-        topk_ids:  [B, T, K] indices to gather.
+-        chunk_size: number of tokens per chunk; only affects memory, not numerics.
+-
+-    Returns:
+-        [B, T, K] tensor with the same dtype as `logits`.
+-    """
+-    B, T, V = logits.shape
+-    K = topk_ids.shape[-1]
+-    flat_logits = logits.reshape(-1, V)  # [N, V]
+-    flat_topk = topk_ids.reshape(-1, K)  # [N, K]
+-    N = flat_logits.shape[0]
+-
+-    # Edge case: empty input (e.g. fully-padded micro-batch).
+-    if N == 0:
+-        return torch.empty((B, T, K), dtype=logits.dtype, device=logits.device)
+-
+-    out = torch.empty((N, K), dtype=logits.dtype, device=logits.device)
+-    for s in range(0, N, chunk_size):
+-        e = min(s + chunk_size, N)
+-        chunk_logits_fp32 = flat_logits[s:e].float()
+-        log_z = torch.logsumexp(chunk_logits_fp32, dim=-1, keepdim=True)  # [c, 1]
+-        chunk_topk_logits = torch.gather(chunk_logits_fp32, dim=-1, index=flat_topk[s:e])
+-        out[s:e] = (chunk_topk_logits - log_z).to(logits.dtype)
+-    return out.reshape(B, T, K)
+ 
+ 
+ def kl_divergence(log_q: torch.Tensor, log_p: torch.Tensor) -> torch.Tensor:

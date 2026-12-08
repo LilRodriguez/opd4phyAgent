@@ -1,0 +1,9 @@
+deps/
+.venv*/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+runs/
+models/
+checkpoints/

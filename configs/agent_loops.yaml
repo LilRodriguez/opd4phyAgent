@@ -1,0 +1,7 @@
+- name: libero_pro
+  _target_: vla_opd_core.agent_loop.libero_pro.LiberoProAgentLoop
+  env_service_endpoint: ""
+  finish_tool_name: "finish"
+  env_reset_timeout: 600.0
+  env_step_timeout: 600.0
+  env_close_timeout: 600.0

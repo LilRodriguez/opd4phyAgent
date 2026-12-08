@@ -1,0 +1,12 @@
+# Core training-side versions. Install CUDA-compatible torch/flash-attn builds first.
+flash_attn==2.8.3
+vllm==0.32.0
+numpy==2.4.6
+transformers==5.16.1
+pillow==13.0.0
+torch==2.13.0+cu130
+qwen-vl-utils==0.0.14
+hydra-core==1.3.3
+omegaconf==2.3.1
+tensordict==0.10.0
+ray==2.55.1
